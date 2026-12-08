@@ -1,5 +1,5 @@
 default_language_version:
-  python: python3.13
+  python: python3.14
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.3.5
@@ -21,12 +21,11 @@ repos:
         args:
           - --line-length=88
           - --preview
-  - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v1.9.0
+  - repo: local
     hooks:
-      - id: mypy
-        args: [--strict]
-        language: python
-        language_version: python3.13
-        additional_dependencies:
-          - "pydantic>=1.10.12"
+      - id: ty
+        name: ty
+        entry: scripts/ty-check
+        language: system
+        types: [python]
+        pass_filenames: false
