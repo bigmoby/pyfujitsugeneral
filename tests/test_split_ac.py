@@ -1,9 +1,6 @@
-"""SplitAC: properties, commands and conversions, as they work today.
+"""SplitAC: properties, commands and conversions."""
 
-These tests describe the current behaviour. Where it is a bug, the test says
-so in its docstring: it is kept as it is until it is fixed on purpose.
-"""
-
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import MagicMock, call
 
@@ -11,6 +8,7 @@ import pytest
 
 from pyfujitsugeneral.const import Capability
 from pyfujitsugeneral.exceptions import (
+    FGLairGeneralException,
     FGLairMethodException,
     FGLairMethodOrDirectionOutOfRangeException,
     FGLairOperationModeNoneException,
@@ -92,10 +90,26 @@ def test_get_prop_from_json_drops_the_other_fields() -> None:
     assert get_prop_from_json("fan_speed", payload) == {"value": 2, "key": 10}
 
 
-def test_get_prop_from_json_without_a_name() -> None:
-    """Bug, kept as it is for now: a property without a name raises KeyError."""
-    with pytest.raises(KeyError):
-        get_prop_from_json("fan_speed", [{"property": {"key": 1}}])
+def test_get_prop_from_json_malformed_entries() -> None:
+    """Entries without a name or that are not objects are skipped."""
+    payload: list[Any] = [
+        {"property": {"key": 1}},
+        {"property": "text"},
+        {"property": {"name": "fan_speed", "key": 10, "value": 2}},
+    ]
+
+    assert get_prop_from_json("fan_speed", payload) == {"value": 2, "key": 10}
+
+
+def test_get_prop_from_json_missing_fields() -> None:
+    """Only the fields the property has are returned."""
+    payload = [
+        {"property": {"name": "fan_speed", "key": 10}},
+        {"property": {"name": "refresh", "key": 14, "value": 0}},
+    ]
+
+    assert get_prop_from_json("fan_speed", payload) == {"key": 10}
+    assert get_prop_from_json("refresh", payload) == {"value": 0, "key": 14}
 
 
 # --- reading the properties -------------------------------------------------
@@ -169,8 +183,8 @@ async def test_value_helpers(fake_client: MagicMock) -> None:
 
 # --- writing a property -----------------------------------------------------
 
-# setter, property, value: after the write the unit reads all its properties again
-REREADING_SETTERS = [
+# setter, property, value
+SETTERS = [
     ("async_set_operation_mode", "operation_mode", 3),
     ("async_set_display_temperature", "display_temperature", 7000),
     ("async_set_outdoor_temperature", "outdoor_temperature", 5000),
@@ -185,17 +199,66 @@ REREADING_SETTERS = [
 ]
 
 
-@pytest.mark.parametrize(("setter", "name", "value"), REREADING_SETTERS)
-async def test_write_then_read_all_properties(
+def _raw_value(unit: SplitAC, name: str) -> Any:
+    [value] = [
+        item["property"]["value"]
+        for item in unit.get_properties()
+        if item["property"]["name"] == name
+    ]
+    return value
+
+
+@pytest.mark.parametrize(("setter", "name", "value"), SETTERS)
+async def test_write_keeps_the_value_without_reading(
     fake_client: MagicMock, setter: str, name: str, value: int
 ) -> None:
-    """A write is followed by a read of all the properties of the unit."""
+    """A write keeps the written value; the properties are not read again.
+
+    The value changes both in the property and in the properties list.
+    """
     unit = await _unit(fake_client)
+    getter = getattr(unit, "get_" + name)
 
     await getattr(unit, setter)(value)
 
     assert _writes(fake_client) == [call(_key(name), value)]
-    assert _reads(fake_client) == 1
+    assert _reads(fake_client) == 0
+    assert getter() == {"value": value, "key": _key(name)}
+    assert _raw_value(unit, name) == value
+
+
+async def test_write_leaves_the_other_properties(fake_client: MagicMock) -> None:
+    """Only the written property changes; the stored answer is not modified."""
+    unit = await _unit(fake_client)
+    before = unit.get_properties()
+
+    await unit.async_set_fan_speed(4)
+
+    assert before == properties_payload()
+    assert unit.get_properties() == properties_payload(fan_speed=4)
+
+
+async def test_failed_write_keeps_the_old_value(fake_client: MagicMock) -> None:
+    """If the write fails, nothing changes and the error is raised."""
+    unit = await _unit(fake_client)
+    fake_client.async_set_device_property.side_effect = FGLairGeneralException("x")
+
+    with pytest.raises(FGLairGeneralException):
+        await unit.async_set_fan_speed(4)
+
+    assert unit.get_fan_speed() == {"value": 2, "key": _key("fan_speed")}
+    assert unit.get_properties() == properties_payload()
+
+
+async def test_write_before_the_properties_list(fake_client: MagicMock) -> None:
+    """A property set by hand can be written without a properties list."""
+    unit = SplitAC(DSN, fake_client, "token.txt", 0.0)
+    unit._fan_speed = {"value": 2, "key": 10}
+
+    await unit.async_set_fan_speed(4)
+
+    assert unit.get_fan_speed() == {"value": 4, "key": 10}
+    assert unit.get_properties() is None
 
 
 @pytest.mark.parametrize(
@@ -216,26 +279,29 @@ async def test_write_then_read_all_properties(
 async def test_write_direction_turns_swing_off(
     fake_client: MagicMock, setter: str, name: str, swing: str
 ) -> None:
-    """A louver direction also turns its swing off: two writes, two reads."""
-    unit = await _unit(fake_client)
+    """A louver direction also turns its swing off: two writes, no read."""
+    unit = await _unit(fake_client, **{swing: 1})
 
     await getattr(unit, setter)(2)
 
     assert _writes(fake_client) == [call(_key(name), 2), call(_key(swing), 0)]
-    assert _reads(fake_client) == 2
+    assert _reads(fake_client) == 0
+    assert _raw_value(unit, name) == 2
+    assert _raw_value(unit, swing) == 0
 
 
 async def test_write_refresh_does_not_read(fake_client: MagicMock) -> None:
-    """Asking the unit to report does not read the properties."""
+    """Asking the unit to report writes refresh and changes nothing else."""
     unit = await _unit(fake_client)
 
     await unit.async_set_refresh(1)
 
     assert _writes(fake_client) == [call(_key("refresh"), 1)]
     assert _reads(fake_client) == 0
+    assert unit.get_properties() == properties_payload()
 
 
-ALL_SETTERS = [setter for setter, _, _ in REREADING_SETTERS] + [
+ALL_SETTERS = [setter for setter, _, _ in SETTERS] + [
     "async_set_refresh",
     "async_set_af_vertical_direction",
     "async_set_af_horizontal_direction",
@@ -304,7 +370,8 @@ async def test_turn_on_uses_the_last_mode(fake_client: MagicMock) -> None:
         _key("operation_mode")
     )
     assert _writes(fake_client) == [call(_key("operation_mode"), 6)]
-    assert _reads(fake_client) == 2
+    assert _reads(fake_client) == 0
+    assert unit.get_operation_mode_desc() == "heat"
 
 
 async def test_turn_on_without_history_uses_auto(fake_client: MagicMock) -> None:
@@ -317,14 +384,28 @@ async def test_turn_on_without_history_uses_auto(fake_client: MagicMock) -> None
     assert _writes(fake_client) == [call(_key("operation_mode"), 2)]
 
 
+async def test_turn_on_without_the_mode(
+    fake_client: MagicMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A unit without the operation mode is not turned on: only a warning."""
+    unit = await _unit(fake_client, operation_mode=None)
+
+    await unit.async_turnOn()
+
+    fake_client.async_get_device_property.assert_not_awaited()
+    fake_client.async_set_device_property.assert_not_awaited()
+    assert "operation mode key not available" in caplog.text
+
+
 async def test_turn_off(fake_client: MagicMock) -> None:
-    """Turning off writes mode 0, then reads the properties twice."""
+    """Turning off writes mode 0, without reading the properties."""
     unit = await _unit(fake_client)
 
     await unit.async_turnOff()
 
     assert _writes(fake_client) == [call(_key("operation_mode"), 0)]
-    assert _reads(fake_client) == 2
+    assert _reads(fake_client) == 0
+    assert unit.get_operation_mode_desc() == "off"
 
 
 @pytest.mark.parametrize(
@@ -446,11 +527,12 @@ async def test_change_operation_mode_none(fake_client: MagicMock) -> None:
 
 
 async def test_change_operation_mode_unknown(fake_client: MagicMock) -> None:
-    """Bug, kept as it is for now: an unknown mode name raises KeyError."""
+    """An unknown mode name is refused without writing."""
     unit = await _unit(fake_client)
 
-    with pytest.raises(KeyError):
+    with pytest.raises(FGLairMethodException):
         await unit.async_change_operation_mode("turbo")
+    fake_client.async_set_device_property.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -463,6 +545,7 @@ async def test_change_operation_mode_unknown(fake_client: MagicMock) -> None:
         (4, "dry"),
         (5, "fan_only"),
         (6, "heat"),
+        (7, "unknown"),
     ],
 )
 async def test_operation_mode_desc(
@@ -497,12 +580,12 @@ async def test_fan_speed_desc(fake_client: MagicMock, value: int, desc: str) -> 
     assert unit.get_fan_speed_desc() == desc
 
 
-async def test_fan_speed_desc_unknown(fake_client: MagicMock) -> None:
-    """Bug, kept as it is for now: an unknown fan speed raises KeyError."""
-    unit = await _unit(fake_client, fan_speed=6)
+@pytest.mark.parametrize("value", [6, None])
+async def test_fan_speed_desc_unknown(fake_client: MagicMock, value: Any) -> None:
+    """An unknown or missing fan speed has no name."""
+    unit = await _unit(fake_client, fan_speed=value)
 
-    with pytest.raises(KeyError):
-        unit.get_fan_speed_desc()
+    assert unit.get_fan_speed_desc() is None
 
 
 @pytest.mark.parametrize(
@@ -580,8 +663,7 @@ async def test_set_vane_position(
 ) -> None:
     """A position turns the swing off, then sets the direction.
 
-    That is three writes (the direction turns the swing off again) and three
-    reads of all the properties.
+    That is three writes (the direction turns the swing off again), no read.
     """
     unit = await _unit(fake_client)
 
@@ -592,7 +674,7 @@ async def test_set_vane_position(
         call(_key(direction), 1),
         call(_key(swing), 0),
     ]
-    assert _reads(fake_client) == 3
+    assert _reads(fake_client) == 0
 
 
 @pytest.mark.parametrize(
@@ -607,6 +689,22 @@ async def test_set_vane_position_out_of_range(
 
     with pytest.raises(FGLairVanePositionNotSupportedException):
         await getattr(unit, method)(position)
+
+
+@pytest.mark.parametrize(
+    "method", ["async_set_vane_vertical_position", "async_set_vane_horizontal_position"]
+)
+async def test_set_vane_position_without_positions(
+    fake_client: MagicMock, method: str
+) -> None:
+    """A louver without its number of positions takes no position."""
+    unit = await _unit(
+        fake_client, af_vertical_num_dir=None, af_horizontal_num_dir=None
+    )
+
+    with pytest.raises(FGLairVanePositionNotSupportedException):
+        await getattr(unit, method)(1)
+    fake_client.async_set_device_property.assert_not_awaited()
 
 
 # --- capabilities -----------------------------------------------------------
@@ -664,11 +762,11 @@ async def test_display_temperature_not_available(fake_client: MagicMock) -> None
 
 
 async def test_display_temperature_never_available(fake_client: MagicMock) -> None:
-    """Bug, kept as it is for now: without a valid value 65535 is converted."""
+    """Without a valid value in the history there is no room temperature."""
     unit = await _unit(fake_client, display_temperature=65535)
-    fake_client.async_get_device_property.return_value = datapoints(65535)
+    fake_client.async_get_device_property.return_value = datapoints(65535, "65535")
 
-    assert await unit.async_get_display_temperature_degree() == 605.4
+    assert await unit.async_get_display_temperature_degree() is None
 
 
 async def test_display_temperature_missing(fake_client: MagicMock) -> None:
@@ -702,35 +800,39 @@ async def test_adjust_temperature_never_available(fake_client: MagicMock) -> Non
 
 
 async def test_adjust_temperature_missing(fake_client: MagicMock) -> None:
-    """Bug, kept as it is for now: without the property it raises KeyError."""
+    """No property, no target temperature."""
     unit = SplitAC(DSN, fake_client, "token.txt", 0.0)
 
-    with pytest.raises(KeyError):
-        await unit.async_get_adjust_temperature_degree()
+    assert await unit.async_get_adjust_temperature_degree() is None
 
 
 @pytest.mark.parametrize(
     ("raw", "degrees"),
-    [(5850, 8.5), (5000, 0.0), (4500, -5.0), (0, -50.0), (65535, 605.4)],
+    [
+        (5850, 8.5),
+        (5000, 0.0),
+        (4500, -5.0),
+        (5000.0, 0.0),
+        (0, None),
+        (65535, None),
+        (True, None),
+        ("5850", None),
+    ],
 )
 async def test_outdoor_temperature_degree(
-    fake_client: MagicMock, raw: int, degrees: float
+    fake_client: MagicMock, raw: Any, degrees: float | None
 ) -> None:
-    """(raw - 5000) / 100.
-
-    Bug, kept as it is for now: 0 and 65535 (not measured) are converted too.
-    """
+    """(raw - 5000) / 100; 0 and 65535 mean not measured."""
     unit = await _unit(fake_client, outdoor_temperature=raw)
 
     assert unit.get_outdoor_temperature_degree() == degrees
 
 
 async def test_outdoor_temperature_missing(fake_client: MagicMock) -> None:
-    """Bug, kept as it is for now: without the property it raises KeyError."""
+    """No property, no outdoor temperature."""
     unit = SplitAC(DSN, fake_client, "token.txt", 0.0)
 
-    with pytest.raises(KeyError):
-        unit.get_outdoor_temperature_degree()
+    assert unit.get_outdoor_temperature_degree() is None
 
 
 @pytest.mark.parametrize(
@@ -754,14 +856,60 @@ async def test_property_history(fake_client: MagicMock) -> None:
     assert await unit._async_get_device_property_history(15) == datapoints(1, 2)
 
 
-async def test_temperatures_stored_as_none(fake_client: MagicMock) -> None:
-    """Dead code today: the stored properties are never None, only empty.
+# --- last report ------------------------------------------------------------
 
-    Both methods check for None, which only happens if a caller sets it.
-    """
+
+def _stamped(name: str, direction: str | None, stamp: str | None) -> dict[str, Any]:
+    prop: dict[str, Any] = {"name": name, "key": 1, "value": 0}
+    if direction is not None:
+        prop["direction"] = direction
+    if stamp is not None:
+        prop["data_updated_at"] = stamp
+    return {"property": prop}
+
+
+def _with_properties(fake_client: MagicMock, properties: Any) -> SplitAC:
     unit = SplitAC(DSN, fake_client, "token.txt", 0.0)
-    unit._outdoor_temperature = None  # ty: ignore[invalid-assignment]
-    unit._adjust_temperature = None  # ty: ignore[invalid-assignment]
+    unit.set_properties(properties)
+    return unit
 
-    assert unit.get_outdoor_temperature_degree() is None
-    assert await unit.async_get_adjust_temperature_degree() is None
+
+def test_last_report_counts_only_output_properties(fake_client: MagicMock) -> None:
+    """The newest time of the properties the unit writes; inputs do not count."""
+    unit = _with_properties(
+        fake_client,
+        [
+            _stamped("display_temperature", "output", "2026-12-08T10:00:00Z"),
+            _stamped("op_status", "output", "2026-12-08T09:00:00Z"),
+            _stamped("refresh", "input", "2026-12-08T11:00:00Z"),
+            _stamped("fan_speed", "output", None),
+            _stamped("adjust_temperature", "output", "not a time"),
+            _stamped("device_name", "output", "2026-12-08T12:00:00"),  # no zone
+            "text",
+            {"other": 1},
+        ],
+    )
+
+    assert unit.get_last_report() == datetime(2026, 12, 8, 10, tzinfo=UTC)
+
+
+def test_last_report_without_directions(fake_client: MagicMock) -> None:
+    """An answer without directions counts all properties."""
+    unit = _with_properties(
+        fake_client,
+        [
+            _stamped("display_temperature", None, "2026-12-08T10:00:00Z"),
+            _stamped("refresh", None, "2026-12-08T11:00:00+00:00"),
+        ],
+    )
+
+    assert unit.get_last_report() == datetime(2026, 12, 8, 11, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "properties",
+    [None, [], [_stamped("refresh", "input", "2026-12-08T11:00:00Z")]],
+)
+def test_last_report_unknown(fake_client: MagicMock, properties: Any) -> None:
+    """No output property with a time, no last report."""
+    assert _with_properties(fake_client, properties).get_last_report() is None
