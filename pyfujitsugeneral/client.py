@@ -30,6 +30,10 @@ AUTHENTICATION_STATUSES = (401, 403)
 LOGIN_BACKOFF_MIN = 120
 LOGIN_BACKOFF_MAX = 1800
 
+# A token refused within this time (seconds) after the login that gave it is
+# not followed by another login: the cloud is refusing logins anyway.
+LOGIN_REUSE = 60
+
 _LOGGER: logging.Logger = logging.getLogger(__package__)
 
 
@@ -40,6 +44,55 @@ def api_headers(access_token: str | None = None) -> dict[str, str]:
     return headers
 
 
+class LoginThrottle:
+    """The logins of one FGLair account: one at a time, a growing wait after failures.
+
+    Every client has its own throttle unless one is given. Give the clients of
+    the same account the same throttle (for example the client created at
+    every retry of a setup) so that a new client does not log in again while
+    the account has to wait.
+    """
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self._backoff = 0.0
+        self._blocked_until = 0.0
+
+    @property
+    def backoff(self) -> float:
+        """Seconds to wait after the last failed login, 0 after a success."""
+        return self._backoff
+
+    @property
+    def blocked_until(self) -> float:
+        """time.monotonic() before which no login is tried, 0 if none."""
+        return self._blocked_until
+
+    def check(self) -> None:
+        """Raise if no login may be tried now."""
+        if time.monotonic() < self._blocked_until:
+            raise FGLairAuthenticationException(
+                "Login skipped: the last login failed, waiting before the next one"
+            )
+
+    def failed(self) -> None:
+        """Wait before the next login: 2 minutes, then twice as long, up to 30."""
+        self._backoff = min(
+            LOGIN_BACKOFF_MAX, max(LOGIN_BACKOFF_MIN, self._backoff * 2)
+        )
+        self._blocked_until = time.monotonic() + self._backoff
+        _LOGGER.warning(
+            "FGLair login failed, no new login for %d seconds", self._backoff
+        )
+
+    def succeeded(self) -> None:
+        """Logins are allowed again at once."""
+        if self._backoff:
+            _LOGGER.info("FGLair login successful again")
+        self._backoff = 0.0
+        self._blocked_until = 0.0
+
+
 class FGLairApiClient:
     def __init__(
         self,
@@ -48,8 +101,14 @@ class FGLairApiClient:
         region: str,
         tokenpath: str,
         session: aiohttp.ClientSession,
+        *,
+        login_throttle: LoginThrottle | None = None,
     ) -> None:
-        """FGLairApiClient API Client."""
+        """FGLairApiClient API Client.
+
+        login_throttle: share it between the clients of the same account;
+        without it the client has its own.
+        """
         self._username = username
         self._password = password
         self._region = region
@@ -98,10 +157,9 @@ class FGLairApiClient:
         self._ACCESS_TOKEN_FILE = tokenpath
         # The access token in use: read from the token file once, then kept here
         self._ACCESS_TOKEN_STR: str | None = None
-        # One login at a time; after a failed login, none until _login_blocked_until
-        self._login_lock = asyncio.Lock()
-        self._login_backoff = 0.0
-        self._login_blocked_until = 0.0
+        self._login_throttle = login_throttle or LoginThrottle()
+        # time.monotonic() of the last login of this client, None if none
+        self._login_at: float | None = None
 
     @staticmethod
     def _api_error_message(response: Any) -> str | None:
@@ -170,31 +228,30 @@ class FGLairApiClient:
         rejected_token is the token the cloud has just refused: if another
         request has already replaced it, the new token is used without a login.
         """
-        async with self._login_lock:
+        throttle = self._login_throttle
+        async with throttle.lock:
             current = self._ACCESS_TOKEN_STR
             if current and current != rejected_token:
                 return current
 
-            if time.monotonic() < self._login_blocked_until:
+            if (
+                current
+                and self._login_at is not None
+                and time.monotonic() - self._login_at < LOGIN_REUSE
+            ):
                 raise FGLairAuthenticationException(
-                    "Login skipped: the last login failed, waiting before the next one"
+                    "Login skipped: the token of a login less than a minute old"
+                    " was refused"
                 )
 
+            throttle.check()
             try:
                 access_token = await self.async_authenticate()
             except FGLairGeneralException:
-                self._login_backoff = min(
-                    LOGIN_BACKOFF_MAX, max(LOGIN_BACKOFF_MIN, self._login_backoff * 2)
-                )
-                self._login_blocked_until = time.monotonic() + self._login_backoff
-                _LOGGER.warning(
-                    "FGLair login failed, no new login for %d seconds",
-                    self._login_backoff,
-                )
+                throttle.failed()
                 raise
 
-            self._login_backoff = 0.0
-            self._login_blocked_until = 0.0
+            throttle.succeeded()
             return access_token
 
     async def _async_request(
@@ -321,6 +378,7 @@ class FGLairApiClient:
             )
 
         self._ACCESS_TOKEN_STR = str(access_token)
+        self._login_at = time.monotonic()
         try:
             async with aiofiles.open(
                 self._ACCESS_TOKEN_FILE, mode="w", encoding="utf-8"

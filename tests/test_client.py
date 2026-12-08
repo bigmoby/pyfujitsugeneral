@@ -2,15 +2,16 @@
 
 import asyncio
 import json
+import logging
 from pathlib import Path
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
 
 from pyfujitsugeneral import client as client_module
-from pyfujitsugeneral.client import FGLairApiClient, api_headers
+from pyfujitsugeneral.client import FGLairApiClient, LoginThrottle, api_headers
 from pyfujitsugeneral.exceptions import (
     FGLairAuthenticationException,
     FGLairGeneralException,
@@ -456,6 +457,7 @@ async def test_failed_login_waits_before_the_next(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """After a failed login no login for 2 minutes, then 4, 8 ... up to 30."""
+    caplog.set_level(logging.INFO)
     cloud.answer_post(EU_SIGN_IN, status=401)
     with pytest.raises(FGLairAuthenticationException):
         await client.async_get_device_properties(DSN)
@@ -473,29 +475,145 @@ async def test_failed_login_waits_before_the_next(
     with pytest.raises(FGLairAuthenticationException):
         await client.async_get_device_properties(DSN)
     assert len(cloud.requests("POST", EU_SIGN_IN)) == 2
-    assert client._login_backoff == 240
+    assert client._login_throttle.backoff == 240
 
     # A successful login ends the waits
     clock[0] += 241
     cloud.answer_post(EU_SIGN_IN, payload={"access_token": TOKEN})
     cloud.answer_get(EU_PROPERTIES, payload=[])
     assert await client.async_get_device_properties(DSN) == []
-    assert client._login_backoff == 0
-    assert client._login_blocked_until == 0
+    assert client._login_throttle.backoff == 0
+    assert client._login_throttle.blocked_until == 0
+    assert "FGLair login successful again" in caplog.text
 
 
-async def test_login_wait_is_capped(
+def test_login_wait_doubles_up_to_30_minutes(clock: list[float]) -> None:
+    """2, 4, 8, 16 minutes, then never more than 30."""
+    throttle = LoginThrottle()
+    waits = []
+    for _ in range(7):
+        throttle.failed()
+        waits.append(throttle.backoff)
+
+    assert waits == [120, 240, 480, 960, 1800, 1800, 1800]
+    assert throttle.blocked_until == clock[0] + 1800
+
+
+def test_success_without_a_wait_logs_nothing(
+    clock: list[float], caplog: pytest.LogCaptureFixture
+) -> None:
+    """A login that succeeds as usual is not reported."""
+    LoginThrottle().succeeded()
+
+    assert not caplog.records
+
+
+async def test_shared_throttle_survives_a_new_client(
+    cloud: FakeCloud, token_file: Path, clock: list[float]
+) -> None:
+    """A new client with the same throttle does not log in during the wait.
+
+    For example the client created at every retry of a setup.
+    """
+    throttle = LoginThrottle()
+    session = cast(aiohttp.ClientSession, cloud)
+    first = FGLairApiClient(
+        "u", "p", "eu", str(token_file), session, login_throttle=throttle
+    )
+    cloud.answer_post(EU_SIGN_IN, status=401)
+    with pytest.raises(FGLairAuthenticationException):
+        await first.async_get_device_properties(DSN)
+
+    clock[0] += 30
+    second = FGLairApiClient(
+        "u", "p", "eu", str(token_file), session, login_throttle=throttle
+    )
+    with pytest.raises(FGLairAuthenticationException, match="Login skipped"):
+        await second.async_get_device_properties(DSN)
+    assert len(cloud.requests("POST", EU_SIGN_IN)) == 1
+
+    # A client with its own throttle is not affected
+    other = FGLairApiClient("u", "p", "eu", str(token_file), session)
+    cloud.answer_post(EU_SIGN_IN, payload={"access_token": TOKEN})
+    cloud.answer_get(EU_PROPERTIES, payload=[])
+    assert await other.async_get_device_properties(DSN) == []
+
+
+async def test_shared_throttle_one_login_at_a_time(
+    cloud: FakeCloud, token_file: Path
+) -> None:
+    """Clients sharing a throttle never log in at the same time."""
+    throttle = LoginThrottle()
+    session = cast(aiohttp.ClientSession, cloud)
+    clients = [
+        FGLairApiClient(
+            "u", "p", "eu", str(token_file) + str(i), session, login_throttle=throttle
+        )
+        for i in range(2)
+    ]
+    running = 0
+    overlapped = False
+
+    def login_of(client: FGLairApiClient) -> AsyncMock:
+        async def login() -> str:
+            nonlocal running, overlapped
+            running += 1
+            overlapped |= running > 1
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            running -= 1
+            client._ACCESS_TOKEN_STR = TOKEN
+            return TOKEN
+
+        return AsyncMock(side_effect=login)
+
+    logins = [login_of(c) for c in clients]
+    for c, login in zip(clients, logins, strict=True):
+        c.async_authenticate = login
+
+    await asyncio.gather(*(c._async_read_token() for c in clients))
+
+    for login in logins:
+        login.assert_awaited_once()
+    assert not overlapped
+
+
+async def test_token_refused_right_after_a_login(
     client: FGLairApiClient, cloud: FakeCloud, clock: list[float]
 ) -> None:
-    """The wait between logins never exceeds 30 minutes."""
-    client._login_backoff = 1800
-    cloud.answer_post(EU_SIGN_IN, exception=TimeoutError())
+    """A token refused less than a minute after its login: no second login.
 
-    with pytest.raises(FGLairGeneralException):
+    The cloud is refusing logins anyway. After a minute a login is tried again.
+    """
+    cloud.answer_post(EU_SIGN_IN, payload={"access_token": TOKEN})
+    cloud.answer_get(EU_PROPERTIES, status=401)
+    with pytest.raises(FGLairAuthenticationException, match="less than a minute"):
         await client.async_get_device_properties(DSN)
+    assert len(cloud.requests("POST", EU_SIGN_IN)) == 1
 
-    assert client._login_backoff == 1800
-    assert client._login_blocked_until == clock[0] + 1800
+    clock[0] += 61
+    cloud.answer_get(EU_PROPERTIES, status=401)
+    cloud.answer_post(EU_SIGN_IN, payload={"access_token": "newer"})
+    cloud.answer_get(EU_PROPERTIES, payload=[])
+    assert await client.async_get_device_properties(DSN) == []
+    assert len(cloud.requests("POST", EU_SIGN_IN)) == 2
+
+
+async def test_stored_token_refused_at_start_logs_in(
+    client: FGLairApiClient, cloud: FakeCloud, token_file: Path
+) -> None:
+    """A token read from the file was not given by a login of this client.
+
+    When it is refused the client logs in, whatever time.monotonic() says
+    (it can be under a minute right after the machine starts).
+    """
+    _store_token(token_file)
+    with patch.object(client_module.time, "monotonic", return_value=5.0):
+        cloud.answer_get(EU_PROPERTIES, status=401)
+        cloud.answer_post(EU_SIGN_IN, payload={"access_token": TOKEN})
+        cloud.answer_get(EU_PROPERTIES, payload=[])
+        assert await client.async_get_device_properties(DSN) == []
+    assert len(cloud.requests("POST", EU_SIGN_IN)) == 1
 
 
 async def test_authenticate_is_not_throttled(
