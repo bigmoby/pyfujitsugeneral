@@ -21,11 +21,14 @@ jobs:
       - name: "Set up Python"
         uses: actions/setup-python@v5.1.1
         with:
-          python-version: "3.13"
+          python-version: "3.14"
           cache: "pip"
 
       - name: "Install requirements"
-        run: python3 -m pip install -r requirements.txt
+        run: python3 -m pip install -r requirements.txt -r requirements_test.txt
 
-      - name: "Run"
+      - name: "Run ruff"
         run: python3 -m ruff check .
+
+      - name: "Run ty"
+        run: ./scripts/ty-check

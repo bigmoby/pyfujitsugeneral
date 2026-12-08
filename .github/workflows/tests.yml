@@ -1,0 +1,31 @@
+name: "Tests"
+
+on:
+  push:
+    branches:
+      - "master"
+      - "main"
+  pull_request:
+    branches:
+      - "master"
+      - "main"
+
+jobs:
+  pytest:
+    name: "Pytest"
+    runs-on: "ubuntu-latest"
+    steps:
+      - name: "Checkout the repository"
+        uses: "actions/checkout@v4.1.7"
+
+      - name: "Set up Python"
+        uses: actions/setup-python@v5.1.1
+        with:
+          python-version: "3.14"
+          cache: "pip"
+
+      - name: "Install requirements"
+        run: python3 -m pip install -r requirements.txt -r requirements_test.txt
+
+      - name: "Run the tests with 100% coverage"
+        run: python3 -m pytest --cov --cov-report=term-missing --cov-fail-under=100
