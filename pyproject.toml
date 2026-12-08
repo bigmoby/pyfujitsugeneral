@@ -24,11 +24,6 @@ requires-python = ">=3.14.2"
 dependencies = [
     "aiofiles>=24.1.0",
     "aiohttp>=3.9.0",
-    "certifi",
-    "chardet",
-    "idna",
-    "requests",
-    "urllib3",
 ]
 
 [project.urls]
@@ -483,7 +478,7 @@ ignore = [
     # "SIM102", # Use a single if statement instead of nested if statements
     # "SIM108", # Use ternary operator {contents} instead of if-else-block
     "SIM115", # Use context handler for opening files
-    # "TRY003", # Avoid specifying long messages outside the exception class
+    "TRY003", # Exceptions carry the reason: the library does not log failures
     "TRY400", # Use `logging.exception` instead of `logging.error`
     "UP006", # keep type annotation style as is
     "UP007", # keep type annotation style as is

@@ -3,20 +3,32 @@
 import asyncio
 import json
 import logging
-import os
 import socket
+import time
 from typing import Any
 
 import aiofiles
 import aiohttp
 
-from pyfujitsugeneral.exceptions import FGLairGeneralException
+from pyfujitsugeneral.exceptions import (
+    FGLairAuthenticationException,
+    FGLairGeneralException,
+)
 from pyfujitsugeneral.utils import isBlank
 
 TIMEOUT = 10
 HEADER_CONTENT_TYPE = "Content-Type"
 HEADER_VALUE_CONTENT_TYPE = "application/json"
 HEADER_AUTHORIZATION = "Authorization"
+
+# HTTP statuses that mean the access token is no longer accepted
+AUTHENTICATION_STATUSES = (401, 403)
+
+# After a failed login no new login is tried for this long (seconds); the wait
+# doubles after every failed login up to the maximum. The FGLair cloud answers
+# many logins in a row with 401 and then stays locked for minutes.
+LOGIN_BACKOFF_MIN = 120
+LOGIN_BACKOFF_MAX = 1800
 
 _LOGGER: logging.Logger = logging.getLogger(__package__)
 
@@ -84,7 +96,12 @@ class FGLairApiClient:
         )
         self._API_GET_DEVICES_URL = API_BASE_URL + "devices.json"
         self._ACCESS_TOKEN_FILE = tokenpath
-        self._ACCESS_TOKEN_STR = None
+        # The access token in use: read from the token file once, then kept here
+        self._ACCESS_TOKEN_STR: str | None = None
+        # One login at a time; after a failed login, none until _login_blocked_until
+        self._login_lock = asyncio.Lock()
+        self._login_backoff = 0.0
+        self._login_blocked_until = 0.0
 
     @staticmethod
     def _api_error_message(response: Any) -> str | None:
@@ -107,56 +124,114 @@ class FGLairApiClient:
 
         return str(error)
 
+    async def _async_read_token_file(self, access_token_file: str) -> str | None:
+        """Return the access token stored in a token file, None if there is none."""
+        try:
+            async with aiofiles.open(access_token_file, encoding="utf-8") as f:
+                content = json.loads(await f.read())
+        except FileNotFoundError:
+            return None
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exception:
+            _LOGGER.warning(
+                "Unable to read cached FGLair access token from %s - %s",
+                access_token_file,
+                exception,
+            )
+            return None
+
+        if not isinstance(content, dict):
+            return None
+        access_token = content.get("access_token")
+        return str(access_token) if access_token else None
+
     async def _async_read_token(self, access_token_file: str = "") -> str:
+        """Return the access token: from memory, else the token file, else a login."""
         if isBlank(access_token_file):
+            if self._ACCESS_TOKEN_STR:
+                return self._ACCESS_TOKEN_STR
             access_token_file = self._ACCESS_TOKEN_FILE
 
-        if (
-            os.path.exists(access_token_file)
-            and os.stat(access_token_file).st_size != 0
-        ):
-            try:
-                async with aiofiles.open(access_token_file, encoding="utf-8") as f:
-                    access_token_file_content = await f.read()
-                access_token = json.loads(access_token_file_content).get("access_token")
-                if access_token:
-                    return str(access_token)
-            except (json.JSONDecodeError, TypeError, OSError) as exception:
-                _LOGGER.warning(
-                    "Unable to read cached FGLair access token from %s - %s",
-                    access_token_file,
-                    exception,
+        access_token = await self._async_read_token_file(access_token_file)
+        if access_token_file != self._ACCESS_TOKEN_FILE:
+            return access_token or await self._async_login()
+
+        # Another request may have logged in while the file was being read:
+        # its token is newer than the one in the file
+        if self._ACCESS_TOKEN_STR:
+            return self._ACCESS_TOKEN_STR
+        if access_token:
+            self._ACCESS_TOKEN_STR = access_token
+            return access_token
+        return await self._async_login()
+
+    async def _async_login(self, rejected_token: str | None = None) -> str:
+        """Log in, one login at a time, with a growing wait after failures.
+
+        rejected_token is the token the cloud has just refused: if another
+        request has already replaced it, the new token is used without a login.
+        """
+        async with self._login_lock:
+            current = self._ACCESS_TOKEN_STR
+            if current and current != rejected_token:
+                return current
+
+            if time.monotonic() < self._login_blocked_until:
+                raise FGLairAuthenticationException(
+                    "Login skipped: the last login failed, waiting before the next one"
                 )
 
-        return await self.async_authenticate()
+            try:
+                access_token = await self.async_authenticate()
+            except FGLairGeneralException:
+                self._login_backoff = min(
+                    LOGIN_BACKOFF_MAX, max(LOGIN_BACKOFF_MIN, self._login_backoff * 2)
+                )
+                self._login_blocked_until = time.monotonic() + self._login_backoff
+                _LOGGER.warning(
+                    "FGLair login failed, no new login for %d seconds",
+                    self._login_backoff,
+                )
+                raise
 
-    async def _async_get_devices(self, access_token: str | None = None) -> Any:
+            self._login_backoff = 0.0
+            self._login_blocked_until = 0.0
+            return access_token
+
+    async def _async_request(
+        self,
+        method: str,
+        url: str,
+        json_data: str = "",
+        access_token: str | None = None,
+    ) -> Any:
+        """Send a request; log in again and retry once only if the token is refused."""
         if not access_token:
             access_token = await self._async_read_token()
-
         try:
-            response_json = await self.api_wrapper(
-                "get", self._API_GET_DEVICES_URL, access_token=access_token
+            return await self.api_wrapper(
+                method, url, json_data=json_data, access_token=access_token
             )
-        except FGLairGeneralException:
-            access_token = await self.async_authenticate()
-            response_json = await self.api_wrapper(
-                "get", self._API_GET_DEVICES_URL, access_token=access_token
+        except FGLairAuthenticationException:
+            access_token = await self._async_login(rejected_token=access_token)
+            return await self.api_wrapper(
+                method, url, json_data=json_data, access_token=access_token
             )
+
+    async def _async_get_devices(self, access_token: str | None = None) -> Any:
+        response_json = await self._async_request(
+            "get", self._API_GET_DEVICES_URL, access_token=access_token
+        )
 
         if api_error := self._api_error_message(response_json):
-            _LOGGER.error(
-                "FGLair API returned an error while fetching devices: %s",
-                api_error,
+            raise FGLairGeneralException(
+                f"FGLair API returned an error while fetching devices: {api_error}"
             )
-            raise FGLairGeneralException
 
         if not isinstance(response_json, list):
-            _LOGGER.error(
-                "Unexpected FGLair devices response type: %s",
-                type(response_json).__name__,
+            raise FGLairGeneralException(
+                "Unexpected FGLair devices response type: "
+                f"{type(response_json).__name__}"
             )
-            raise FGLairGeneralException
 
         return response_json
 
@@ -168,70 +243,35 @@ class FGLairApiClient:
             try:
                 dsn = device["device"]["dsn"]
             except (KeyError, TypeError) as exception:
-                _LOGGER.error(
-                    "Unexpected FGLair device entry while parsing DSN: %s",
-                    device,
-                )
-                raise FGLairGeneralException from exception
+                raise FGLairGeneralException(
+                    f"Unexpected FGLair device entry while parsing DSN: {device}"
+                ) from exception
 
             if not dsn:
-                _LOGGER.error("FGLair device entry does not contain a DSN: %s", device)
-                raise FGLairGeneralException
+                raise FGLairGeneralException(
+                    f"FGLair device entry does not contain a DSN: {device}"
+                )
 
             devices_dsn.append(str(dsn))
 
         return devices_dsn
 
     async def async_get_device_property(self, property_code: int) -> Any:
-        access_token = await self._async_read_token()
-        try:
-            return await self.api_wrapper(
-                "get",
-                self._API_SET_PROPERTIES_URL.format(property=property_code),
-                access_token=access_token,
-            )
-        except FGLairGeneralException:
-            access_token = await self.async_authenticate()
-            return await self.api_wrapper(
-                "get",
-                self._API_SET_PROPERTIES_URL.format(property=property_code),
-                access_token=access_token,
-            )
+        return await self._async_request(
+            "get", self._API_SET_PROPERTIES_URL.format(property=property_code)
+        )
 
     async def async_get_device_properties(self, dsn: str) -> Any:
-        access_token = await self._async_read_token()
-        try:
-            return await self.api_wrapper(
-                "get",
-                url=self._API_GET_PROPERTIES_URL.format(DSN=dsn),
-                access_token=access_token,
-            )
-        except FGLairGeneralException:
-            access_token = await self.async_authenticate()
-            return await self.api_wrapper(
-                "get",
-                url=self._API_GET_PROPERTIES_URL.format(DSN=dsn),
-                access_token=access_token,
-            )
+        return await self._async_request(
+            "get", self._API_GET_PROPERTIES_URL.format(DSN=dsn)
+        )
 
     async def async_set_device_property(self, property_code: int, value: Any) -> Any:
-        access_token = await self._async_read_token()
-        json_data = json.dumps({"datapoint": {"value": str(value)}})
-        try:
-            return await self.api_wrapper(
-                "post",
-                url=self._API_SET_PROPERTIES_URL.format(property=property_code),
-                json_data=json_data,
-                access_token=access_token,
-            )
-        except FGLairGeneralException:
-            access_token = await self.async_authenticate()
-            return await self.api_wrapper(
-                "post",
-                url=self._API_SET_PROPERTIES_URL.format(property=property_code),
-                json_data=json_data,
-                access_token=access_token,
-            )
+        return await self._async_request(
+            "post",
+            self._API_SET_PROPERTIES_URL.format(property=property_code),
+            json_data=json.dumps({"datapoint": {"value": str(value)}}),
+        )
 
     async def _async_check_token_validity(
         self, access_token: str | None = None
@@ -252,6 +292,11 @@ class FGLairApiClient:
             return False
 
     async def async_authenticate(self) -> str:
+        """Log in with the account and store the access token (memory and file).
+
+        This always logs in: use it to check credentials. Requests log in by
+        themselves when the cloud refuses the token, one login at a time.
+        """
         response = await self.api_wrapper(
             "post",
             url=self._API_GET_ACCESS_TOKEN_URL,
@@ -259,27 +304,35 @@ class FGLairApiClient:
         )
 
         if api_error := self._api_error_message(response):
-            _LOGGER.error("FGLair authentication failed: %s", api_error)
-            raise FGLairGeneralException
+            raise FGLairAuthenticationException(
+                f"FGLair authentication failed: {api_error}"
+            )
 
         if not isinstance(response, dict):
-            _LOGGER.error(
-                "Unexpected FGLair authentication response type: %s",
-                type(response).__name__,
+            raise FGLairGeneralException(
+                "Unexpected FGLair authentication response type: "
+                f"{type(response).__name__}"
             )
-            raise FGLairGeneralException
 
         access_token = response.get("access_token")
         if not access_token:
-            _LOGGER.error("FGLair authentication response did not include access_token")
-            raise FGLairGeneralException
+            raise FGLairGeneralException(
+                "FGLair authentication response did not include access_token"
+            )
 
-        async with aiofiles.open(
-            self._ACCESS_TOKEN_FILE, mode="w", encoding="utf-8"
-        ) as f:
-            await f.write(json.dumps(response))
-
-        self._ACCESS_TOKEN_STR = access_token
+        self._ACCESS_TOKEN_STR = str(access_token)
+        try:
+            async with aiofiles.open(
+                self._ACCESS_TOKEN_FILE, mode="w", encoding="utf-8"
+            ) as f:
+                await f.write(json.dumps(response))
+        except OSError as exception:
+            # The token works from memory; only the next start needs a new login
+            _LOGGER.warning(
+                "Unable to store the FGLair access token in %s - %s",
+                self._ACCESS_TOKEN_FILE,
+                exception,
+            )
         return str(access_token)
 
     async def api_wrapper(
@@ -290,51 +343,50 @@ class FGLairApiClient:
         access_token: str | None = None,
         headers: dict[str, str] | None = None,
     ) -> Any:
-        """Get information from the API."""
-        try:
-            if not headers:
-                headers = api_headers(access_token=access_token)
+        """Send one request and return its JSON answer.
 
+        Every failure raises FGLairGeneralException with the reason; a refused
+        token (HTTP 401 or 403) raises FGLairAuthenticationException. Failures
+        are not logged here: the caller decides how to report them.
+        """
+        if not headers:
+            headers = api_headers(access_token=access_token)
+
+        try:
             async with asyncio.timeout(TIMEOUT):
                 if method == "get":
                     request = self._session.get(url, headers=headers)
                 elif method == "post":
                     request = self._session.post(url, headers=headers, data=json_data)
                 else:
-                    raise FGLairGeneralException
+                    raise FGLairGeneralException(f"Unsupported method {method}")
 
                 async with request as response:
                     response.raise_for_status()
                     return await response.json()
 
+        except FGLairGeneralException:
+            raise
         except TimeoutError as exception:
-            _LOGGER.error(
-                "Timeout error fetching information from %s - %s",
-                url,
-                exception,
-            )
-            raise FGLairGeneralException from exception
+            raise FGLairGeneralException(f"Timeout fetching {url}") from exception
         except aiohttp.ContentTypeError as exception:
-            _LOGGER.error(
-                "Error decoding JSON while fetching information from %s - %s",
-                url,
-                exception,
-            )
-            raise FGLairGeneralException from exception
+            raise FGLairGeneralException(
+                f"Error decoding JSON from {url} - {exception}"
+            ) from exception
+        except aiohttp.ClientResponseError as exception:
+            message = f"HTTP {exception.status} from {url}"
+            if exception.status in AUTHENTICATION_STATUSES:
+                raise FGLairAuthenticationException(message) from exception
+            raise FGLairGeneralException(message) from exception
         except (KeyError, TypeError) as exception:
-            _LOGGER.error(
-                "Error parsing information from %s - %s",
-                url,
-                exception,
-            )
-            raise FGLairGeneralException from exception
+            raise FGLairGeneralException(
+                f"Error parsing information from {url} - {exception}"
+            ) from exception
         except (aiohttp.ClientError, socket.gaierror) as exception:
-            _LOGGER.error(
-                "Error fetching information from %s - %s",
-                url,
-                exception,
-            )
-            raise FGLairGeneralException from exception
+            raise FGLairGeneralException(
+                f"Error fetching information from {url} - {exception}"
+            ) from exception
         except Exception as exception:  # pylint: disable=broad-except
-            _LOGGER.error("Something really wrong happened! - %s", exception)
-            raise FGLairGeneralException from exception
+            raise FGLairGeneralException(
+                f"Unexpected error fetching {url} - {exception}"
+            ) from exception
