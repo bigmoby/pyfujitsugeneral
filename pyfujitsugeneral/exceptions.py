@@ -27,6 +27,10 @@ class FGLairGeneralException(FGLairBaseException):
     """Raise my general exception."""
 
 
+class FGLairAuthenticationException(FGLairGeneralException):
+    """The FGLair cloud refused the login or the access token."""
+
+
 class FGLairMethodException(FGLairBaseException):
     """Raise wrong method usage exception."""
 

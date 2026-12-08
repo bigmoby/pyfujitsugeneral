@@ -1,6 +1,8 @@
 """Shared fixtures: an FGLair cloud answering with recorded-like payloads."""
 
+import asyncio
 from collections import defaultdict, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -113,6 +115,7 @@ class _Response:
         self._answer = answer
 
     async def __aenter__(self) -> _Response:
+        await asyncio.sleep(0)  # like a network request, let other tasks run
         if self._answer.exception is not None:
             raise self._answer.exception
         return self
@@ -145,6 +148,16 @@ class FakeCloud:
         default_factory=lambda: defaultdict(deque)
     )
     sent: list[SentRequest] = field(default_factory=list)
+    # Answers decided by a function of the request, used before the queues
+    responders: dict[tuple[str, str], Callable[[SentRequest], dict[str, Any]]] = field(
+        default_factory=dict
+    )
+
+    def respond_get(
+        self, url: str, responder: Callable[[SentRequest], dict[str, Any]]
+    ) -> None:
+        """Answer every GET request to a URL with responder(request)."""
+        self.responders["GET", url] = responder
 
     def answer_get(self, url: str, **answer: Any) -> None:
         """Prepare the next answer to a GET request."""
@@ -161,7 +174,10 @@ class FakeCloud:
     def _request(
         self, method: str, url: str, headers: dict[str, str], data: str | None
     ) -> _Response:
-        self.sent.append(SentRequest(method, url, headers, data))
+        request = SentRequest(method, url, headers, data)
+        self.sent.append(request)
+        if responder := self.responders.get((method, url)):
+            return _Response(_Answer(**responder(request)))
         queue = self.answers[method, url]
         assert queue, f"unexpected request {method} {url}"
         return _Response(queue.popleft())
